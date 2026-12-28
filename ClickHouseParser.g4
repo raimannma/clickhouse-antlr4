@@ -16,7 +16,10 @@ options { tokenVocab = ClickHouseLexer; }
 
 query           : SEMICOLON* (statementChain (SEMICOLON+ statementChain)*)? SEMICOLON* EOF ;
 
-statementChain  : (EXECUTE AS identifier)? statement (PARALLEL WITH statement)* ;
+statementChain
+    : (EXECUTE AS accessEntityNameTarget)? statement (PARALLEL WITH statement)*
+    | EXECUTE AS accessEntityNameTarget                  // switches the session user
+    ;
 
 statement
     : selectUnion                       # stmtSelect
@@ -179,6 +182,13 @@ nonReservedKeyword
     | WRITABLE | WRITE | WW
     | YEAR | YEARS | YY | YYYY
     | ZKPATH | ZONE | ZOOKEEPER
+    | AI | AMBER | CALL | GCS | HOP | NODE | PROCTIME | RESULT | SEGMENTS | SFTP | SHARDS
+    | SUBSTRAIT | TAIL | TUMBLE | VORTEX | WAREHOUSE
+    // Every keyword token has to be listed somewhere here (or in reservedKeyword),
+    // otherwise the word cannot be used as a name: `SETTINGS base_backup = ...`.
+    | ALLOWED_LATENESS | BASE_BACKUP | CATALOG | CENTURY | CHANGEABLE_IN_READONLY
+    | CLUSTER_HOST_IDS | DECADE | IS_OBJECT_ID | NO_AUTHENTICATION | PART_MOVE_TO_SHARD
+    | SSL_CERTIFICATE | STRICTLY_ASCENDING | WASM | WITH_ITEMINDEX
     ;
 
 // Compound identifier: dotted chain, each part is a simple identifier or a
@@ -661,9 +671,15 @@ withClause
     ;
 
 withElement
-    : identifier AS MATERIALIZED? LPAREN selectSubquery RPAREN              # weSubquery
-    | identifier LPAREN identifier (COMMA identifier)* RPAREN AS LPAREN selectSubquery RPAREN   # weSubqueryAliases
+    : identifier cteKeyClause? AS MATERIALIZED? LPAREN selectSubquery RPAREN   # weSubquery
+    | identifier LPAREN identifier (COMMA identifier)* RPAREN cteKeyClause?
+        AS MATERIALIZED? LPAREN selectSubquery RPAREN                        # weSubqueryAliases
     | expr (AS identifier)?                                                  # weExprAlias
+    ;
+
+// `WITH RECURSIVE t USING KEY (k) AS (...)` (ParserWithElement.cpp).
+cteKeyClause
+    : USING KEY LPAREN identifier (COMMA identifier)* RPAREN
     ;
 
 selectItemList
@@ -828,9 +844,10 @@ joinConstraint
     | USING STAR                       // JOIN ... USING *
     ;
 
-// USING may alias columns inline: `USING (x AS y)`.
+// Upstream reads USING as an expression list: columns, inline aliases
+// (`USING (x AS y)`) and JSON subcolumns (`USING (j.a.:`UInt32`)`).
 usingItem
-    : compoundIdentifier (AS identifier)?
+    : expr (AS identifier)?
     ;
 
 tableExpressionAtom
@@ -845,8 +862,13 @@ tableExpressionAtom
 // ParserStreamSettings.cpp. A bare `STREAM` is also a legal alias, which the
 // alias alternative above wins; acceptance is identical either way.
 streamClause
-    : STREAM BOUNDED? UNORDERED? (CURSOR cursorObject)?
-        (WATERMARK FOR identifier AS expr (IDLE TIMEOUT INTERVAL NUMBER intervalUnit)?)?
+    : STREAM BOUNDED? UNORDERED? (CURSOR cursorObject | TAIL)?
+        ((WATERMARK FOR identifier AS expr | PROCTIME) (IDLE TIMEOUT streamInterval)?)?
+        (TUMBLE streamInterval | HOP streamInterval EVERY streamInterval)?
+    ;
+
+streamInterval
+    : INTERVAL? NUMBER intervalUnit
     ;
 
 // Nested `{'key': int | {...}, ...}` object flattened into dotted paths upstream.
@@ -1003,6 +1025,7 @@ createStatement
     | createDictionary
     | createIndex
     | createHypothetical
+    | createIcebergWarehouse
     ;
 
 createOrReplace
@@ -1017,7 +1040,7 @@ createTable
     : createOrReplace TEMPORARY? TABLE ifNotExists?
         databaseAndTableName uuidClause? onCluster?
         tableBody?
-        (engineClause | asSelect | commentClause | settingsClause | formatClause)*
+        (engineClause | sqlSecurity | asSelect | commentClause | settingsClause | formatClause)*
     ;
 
 uuidClause
@@ -1275,6 +1298,7 @@ createDictionary
         LPAREN dictionaryAttribute (COMMA dictionaryAttribute)* COMMA? RPAREN
         (PRIMARY KEY (LPAREN expr (COMMA expr)* RPAREN | expr (COMMA expr)*))?
         dictionaryBodyClause*
+        sqlSecurity?
         commentClause?
     ;
 
@@ -1343,6 +1367,12 @@ createHypothetical
     | CREATE HYPOTHETICAL PROJECTION ifNotExists? identifier ON databaseAndTableName projectionBody
     ;
 
+// ParserIcebergWarehouseQueries.cpp
+createIcebergWarehouse
+    : CREATE ICEBERG WAREHOUSE ifNotExists? identifier
+        SETTINGS settingAssignment (COMMA settingAssignment)*
+    ;
+
 indexColumn
     : expr (ASC | ASCENDING | DESC | DESCENDING)?
     ;
@@ -1383,6 +1413,13 @@ alterColumn
     | (MODIFY | ALTER) COLUMN ifExists? compoundIdentifier REMOVE (DEFAULT | MATERIALIZED | ALIAS | CODEC | COMMENT | TTL | SETTINGS)
     | (MODIFY | ALTER) COLUMN ifExists? compoundIdentifier RESET SETTING identifier (COMMA identifier)*
     | (MODIFY | ALTER) COLUMN ifExists? compoundIdentifier MODIFY SETTING settingAssignment (COMMA settingAssignment)*
+    | (MODIFY | ALTER) COLUMN ifExists? compoundIdentifier ADD ENUM VALUES LPAREN addedEnumValue (COMMA addedEnumValue)* RPAREN
+    ;
+
+// Without a number, the next free one is assigned.
+addedEnumValue
+    : enumElement
+    | STRING_LITERAL | BIN_STRING_LITERAL | HEX_STRING_LITERAL
     ;
 
 ifExists : IF EXISTS ;
@@ -1426,8 +1463,8 @@ alterTableLevel
     | MATERIALIZE TTL (IN PARTITION partitionKey)?
     | MODIFY QUERY selectUnion
     | MODIFY refreshStrategy
-    | MODIFY SETTING settingAssignment (COMMA settingAssignment)*
-    | RESET SETTING identifier (COMMA identifier)*
+    | MODIFY SETTING settingAssignment (COMMA settingAssignment)* (ON LOCAL GROUP)?
+    | RESET SETTING identifier (COMMA identifier)* (ON LOCAL GROUP)?
     | MODIFY COMMENT STRING_LITERAL
     | MODIFY DATABASE COMMENT STRING_LITERAL
     | MODIFY sqlSecurity
@@ -1441,7 +1478,7 @@ alterPartition
     | DROP PARTITION (partitionKey | ALL)
     | DROP PART expr
     | DROP DETACHED PARTITION partitionKey
-    | DROP DETACHED PART expr
+    | DROP DETACHED PART LIKE? expr
     | FORGET PARTITION partitionKey
     | MOVE PARTITION partitionKey (TO (DISK | VOLUME | TABLE | SHARD) expr)?
     | MOVE PART expr (TO (DISK | VOLUME | TABLE | SHARD) expr)?
@@ -1482,6 +1519,7 @@ dropStatement
     | DROP INDEX ifExists? identifier onCluster? (ON databaseAndTableName)?
     | DROP HYPOTHETICAL (INDEX | PROJECTION) ifExists? identifier ON databaseAndTableName
     | DROP ALL HYPOTHETICAL (INDEXES | PROJECTIONS)
+    | DROP ICEBERG WAREHOUSE ifExists? identifier
     ;
 
 undropStatement
@@ -1573,6 +1611,12 @@ systemCommand
     | SUSPEND (FOR expr (SECOND | SECONDS))?
     | UNFREEZE (WITH NAME STRING_LITERAL)?
     | UNLOCK SNAPSHOT STRING_LITERAL (FROM identifier LPAREN functionArgList? RPAREN)?
+    | DROP AMBER NODE ifExists? STRING_LITERAL
+    | ALLOCATE AMBER VOLUME IN CLUSTER NUMBER
+    | CREATE AMBER VOLUME NUMBER IN CLUSTER NUMBER SHARDS NUMBER SEGMENTS NUMBER
+    | DROP AMBER VOLUME NUMBER FROM CLUSTER NUMBER
+    | (PREWARM | CLEAR | DROP) VECTOR SIMILARITY INDEX CACHE onCluster?
+        FOR TABLE databaseAndTableName (INDEX identifier)?
     // START / STOP / RESTART / RESTORE families
     | (START | STOP | RESTART | RESTORE | SYNC | WAIT | REFRESH | CANCEL | TEST | PAUSE | RESUME | DROP | CLEAR | LOAD | UNLOAD | PREWARM | ENABLE | DISABLE | NOTIFY | RELOAD | FLUSH | RESET | SYNC | SET | UNSET | ALLOCATE | FREE | SCHEDULE) systemCommandTail
     // SYSTEM KILL ...
@@ -1619,6 +1663,7 @@ showStatement
     | SHOW DATABASE databaseAndTableName (settingsClause | formatClause)*     # showDatabase // alias for SHOW CREATE DATABASE
     | SHOW TEMPORARY VIEW databaseAndTableName (settingsClause | formatClause)*  # showTemporaryView
     | SHOW FULL? TEMPORARY? TABLES (FROM databaseAndTableName | IN databaseAndTableName)? showFilter? limitOptional? (settingsClause | formatClause)*   # showTables
+    | SHOW FULL? MATERIALIZED? VIEWS ((FROM | IN) databaseAndTableName)? showFilter? limitOptional? (settingsClause | formatClause)*   # showViews
     | SHOW FULL? DATABASES showFilter? limitOptional? (settingsClause | formatClause)*  # showDatabases
     | SHOW FULL? CLUSTERS showFilter? limitOptional? (settingsClause | formatClause)*   # showClusters
     | SHOW FULL? CLUSTER (STRING_LITERAL | identifier) (settingsClause | formatClause)*  # showCluster
@@ -1705,6 +1750,7 @@ explainKind
     | CURRENT TRANSACTION
     | ANALYZE
     | WHATIF
+    | SUBSTRAIT
     ;
 
 // =============================================================================
@@ -1753,7 +1799,7 @@ detachStatement
 grantStatement
     : GRANT onCluster? grantPrivItem (COMMA grantPrivItem)*
         TO granteeList (WITH GRANT OPTION | WITH REPLACE OPTION)*
-    | GRANT onCluster? roleList TO granteeList
+    | GRANT onCluster? grantedRoleList TO granteeList
         (WITH ADMIN OPTION | WITH REPLACE OPTION)*
     ;
 
@@ -1765,7 +1811,7 @@ grantPrivItem
 revokeStatement
     : REVOKE onCluster? (GRANT OPTION FOR | ADMIN OPTION FOR)?
         (privilegeList ON grantTarget FROM granteeList
-         | roleList FROM granteeList)
+         | grantedRoleList FROM granteeList)
     ;
 
 checkGrantStatement
@@ -1792,6 +1838,7 @@ privilegeWord
 
 grantTarget
     : STAR DOT STAR
+    | STAR                                              // every table of the current database
     | identifier DOT STAR
     | identifier STAR DOT STAR                          // GRANT ... ON prefix*.*
     | identifier STAR                                   // GRANT ... ON foo*
@@ -1808,7 +1855,12 @@ granteeList
 grantee
     : CURRENT_USER
     | CURRENTUSER
-    | identifier
+    | accessEntityNameTarget
+    ;
+
+// GRANT/REVOKE also take `{role:Identifier}`; SET ROLE does not.
+grantedRoleList
+    : accessEntityNameTarget (COMMA accessEntityNameTarget)*
     ;
 
 roleList
@@ -1899,10 +1951,8 @@ accessEntityBodyItem
     | validClause
     | IN STRING_LITERAL
     | TO granteeList
-    | FOR (SELECT | INSERT | UPDATE | DELETE | ALL)
+    | policyFilter (COMMA policyFilter)*
     | AS (PERMISSIVE | RESTRICTIVE)
-    | USING expr
-    | WITH CHECK expr
     | UPDATE assignmentList                  // masking-policy body: UPDATE col = expr [, ...]
     | (KEYED | KEY) BY (identifier | STRING_LITERAL) (COMMA (identifier | STRING_LITERAL))*
     | NOT KEYED
@@ -1915,6 +1965,17 @@ accessEntityBodyItem
     | ENABLE FOR granteeList
     | DISABLE FOR granteeList
     | commentClause
+    ;
+
+// Row policy filter (parseForClauses in ParserCreateRowPolicyQuery.cpp); the
+// filter may be NONE, which `expr` already reads as an identifier.
+policyFilter
+    : (FOR policyCommand (COMMA policyCommand)*)?
+      (USING expr (WITH CHECK expr)? | WITH CHECK expr)
+    ;
+
+policyCommand
+    : SELECT | INSERT | UPDATE | DELETE | ALL
     ;
 
 hostSpec
